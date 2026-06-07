@@ -1,0 +1,130 @@
+package fr.anticheat.module;
+
+import fr.anticheat.OptiShieldPlugin;
+import org.bukkit.FluidCollisionMode;
+import org.bukkit.Location;
+import org.bukkit.World;
+import org.bukkit.scheduler.BukkitTask;
+import org.bukkit.util.RayTraceResult;
+import org.bukkit.util.Vector;
+import org.bukkit.entity.Player;
+
+import java.util.List;
+
+/**
+ * AntiFreecam (mitigation par occlusion).
+ *
+ * Le freecam "pur" n'est PAS bloquable cote serveur : il exploite des
+ * chunks deja envoyes au client. La seule mitigation reelle est de
+ * casser ce a quoi le freecam sert : voir des joueurs caches derriere
+ * un mur (usage radar / wallhack).
+ *
+ * Ce module masque (player.hideEntity) tout joueur qu'un observateur
+ * ne peut pas voir en ligne droite (raytrace bloque par des blocs).
+ * Quand la ligne de vue se degage, le joueur est re-affiche.
+ *
+ * Optimisations :
+ *  - intervalle configurable (pas chaque tick)
+ *  - distance max (on ignore au-dela)
+ *  - distance min (jamais de masquage en combat tres proche)
+ *  - seuls les JOUEURS sont traites (cout borne en O(joueurs^2))
+ */
+public class AntiFreecamModule extends Module {
+
+    private BukkitTask task;
+    private long interval;
+    private double maxDistance;
+    private double maxDistanceSq;
+    private double minDistance;
+    private double minDistanceSq;
+
+    public AntiFreecamModule(OptiShieldPlugin plugin) {
+        super(plugin);
+    }
+
+    @Override
+    public String configKey() {
+        return "anti-freecam";
+    }
+
+    @Override
+    protected void onEnable() {
+        interval = Math.max(1, plugin.getConfig().getLong(configKey() + ".check-interval-ticks", 8));
+        maxDistance = plugin.getConfig().getDouble(configKey() + ".max-distance", 48.0);
+        minDistance = plugin.getConfig().getDouble(configKey() + ".min-distance", 4.0);
+        maxDistanceSq = maxDistance * maxDistance;
+        minDistanceSq = minDistance * minDistance;
+
+        task = plugin.getServer().getScheduler().runTaskTimer(plugin, this::tick, interval, interval);
+    }
+
+    private void tick() {
+        List<? extends Player> players = plugin.getServer().getOnlinePlayers().stream().toList();
+        int n = players.size();
+        if (n < 2) return;
+
+        for (int i = 0; i < n; i++) {
+            Player observer = players.get(i);
+            if (observer.hasPermission("optishield.bypass")) continue;
+            World w = observer.getWorld();
+            Location eye = observer.getEyeLocation();
+
+            for (int j = 0; j < n; j++) {
+                if (i == j) continue;
+                Player target = players.get(j);
+                if (target.getWorld() != w) continue;
+
+                Location tl = target.getLocation();
+                double distSq = eye.distanceSquared(tl);
+
+                // Hors portee -> on laisse le tracking vanilla gerer (rien a faire)
+                if (distSq > maxDistanceSq) {
+                    if (!observer.canSee(target)) observer.showEntity(plugin, target);
+                    continue;
+                }
+                // Tres proche -> toujours visible (evite les effets de bord en combat)
+                if (distSq < minDistanceSq) {
+                    if (!observer.canSee(target)) observer.showEntity(plugin, target);
+                    continue;
+                }
+
+                boolean occluded = isOccluded(w, eye, target);
+                if (occluded) {
+                    if (observer.canSee(target)) observer.hideEntity(plugin, target);
+                } else {
+                    if (!observer.canSee(target)) observer.showEntity(plugin, target);
+                }
+            }
+        }
+    }
+
+    /** true si un bloc opaque coupe la ligne de vue entre l'oeil et la cible. */
+    private boolean isOccluded(World w, Location eye, Player target) {
+        Location targetEye = target.getEyeLocation();
+        Vector dir = targetEye.toVector().subtract(eye.toVector());
+        double dist = dir.length();
+        if (dist <= 0.01) return false;
+        dir.normalize();
+
+        RayTraceResult res = w.rayTraceBlocks(eye, dir, dist,
+                FluidCollisionMode.NEVER, true);
+        // S'il y a un bloc touche avant la cible -> occlus
+        return res != null && res.getHitBlock() != null;
+    }
+
+    @Override
+    protected void onDisable() {
+        if (task != null) {
+            task.cancel();
+            task = null;
+        }
+        // On re-affiche tout pour ne laisser personne masque
+        for (Player observer : plugin.getServer().getOnlinePlayers()) {
+            for (Player target : plugin.getServer().getOnlinePlayers()) {
+                if (observer != target && !observer.canSee(target)) {
+                    observer.showEntity(plugin, target);
+                }
+            }
+        }
+    }
+}

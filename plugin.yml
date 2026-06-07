@@ -1,0 +1,121 @@
+package fr.anticheat.module;
+
+import com.comphenix.protocol.PacketType;
+import com.comphenix.protocol.ProtocolLibrary;
+import com.comphenix.protocol.ProtocolManager;
+import com.comphenix.protocol.events.ListenerPriority;
+import com.comphenix.protocol.events.PacketAdapter;
+import com.comphenix.protocol.events.PacketEvent;
+import fr.anticheat.OptiShieldPlugin;
+import org.bukkit.ChatColor;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.HandlerList;
+import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerRegisterChannelEvent;
+
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+
+/**
+ * AntiMinimap.
+ *
+ * 1) Bloque les canaux de plugin-messaging utilises par les mods minimap
+ *    "fair-play" (Xaero, JourneyMap, VoxelMap...) dans les deux sens.
+ *    -> casse le partage de waypoints / radar cooperatif.
+ * 2) Detecte les joueurs qui enregistrent ces canaux (log / kick).
+ *
+ * Limite connue : une minimap qui se contente de lire les chunks deja
+ * rendus ne peut pas etre bloquee a 100% cote serveur.
+ */
+public class AntiMinimapModule extends Module implements Listener {
+
+    private final Set<String> blocked = new HashSet<>();
+    private PacketAdapter outgoing;
+    private PacketAdapter incoming;
+    private boolean logDetection;
+    private String detectionAction;
+    private String kickMessage;
+
+    public AntiMinimapModule(OptiShieldPlugin plugin) {
+        super(plugin);
+    }
+
+    @Override
+    public String configKey() {
+        return "anti-minimap";
+    }
+
+    @Override
+    protected void onEnable() {
+        blocked.clear();
+        List<String> list = plugin.getConfig().getStringList(configKey() + ".blocked-channels");
+        for (String s : list) blocked.add(s.toLowerCase(Locale.ROOT));
+
+        logDetection = plugin.getConfig().getBoolean(configKey() + ".log-detection", true);
+        detectionAction = plugin.getConfig().getString(configKey() + ".detection-action", "NONE")
+                .toUpperCase(Locale.ROOT);
+        kickMessage = ChatColor.translateAlternateColorCodes('&',
+                plugin.getConfig().getString(configKey() + ".kick-message", "&cClient minimap detecte."));
+
+        ProtocolManager pm = ProtocolLibrary.getProtocolManager();
+
+        outgoing = new PacketAdapter(plugin, ListenerPriority.NORMAL,
+                PacketType.Play.Server.CUSTOM_PAYLOAD) {
+            @Override
+            public void onPacketSending(PacketEvent event) {
+                if (isBlockedChannel(event)) event.setCancelled(true);
+            }
+        };
+        incoming = new PacketAdapter(plugin, ListenerPriority.NORMAL,
+                PacketType.Play.Client.CUSTOM_PAYLOAD) {
+            @Override
+            public void onPacketReceiving(PacketEvent event) {
+                if (isBlockedChannel(event)) event.setCancelled(true);
+            }
+        };
+
+        pm.addPacketListener(outgoing);
+        pm.addPacketListener(incoming);
+        plugin.getServer().getPluginManager().registerEvents(this, plugin);
+    }
+
+    private boolean isBlockedChannel(PacketEvent event) {
+        try {
+            // MinecraftKey (namespace:key) du canal custom-payload
+            Object key = event.getPacket().getMinecraftKeys().readSafely(0);
+            if (key == null) return false;
+            String full = key.toString().toLowerCase(Locale.ROOT);
+            return blocked.contains(full);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    @EventHandler
+    public void onRegisterChannel(PlayerRegisterChannelEvent event) {
+        String channel = event.getChannel().toLowerCase(Locale.ROOT);
+        if (!blocked.contains(channel)) return;
+
+        Player p = event.getPlayer();
+        if (p.hasPermission("optishield.bypass")) return;
+
+        if (logDetection) {
+            plugin.getLogger().info("[AntiMinimap] " + p.getName()
+                    + " utilise un client minimap (canal: " + channel + ")");
+        }
+        if ("KICK".equals(detectionAction)) {
+            plugin.getServer().getScheduler().runTask(plugin, () -> p.kickPlayer(kickMessage));
+        }
+    }
+
+    @Override
+    protected void onDisable() {
+        ProtocolManager pm = ProtocolLibrary.getProtocolManager();
+        if (outgoing != null) { pm.removePacketListener(outgoing); outgoing = null; }
+        if (incoming != null) { pm.removePacketListener(incoming); incoming = null; }
+        HandlerList.unregisterAll(this);
+    }
+}
